@@ -39,6 +39,16 @@ class NanitRequestTimeout(NanitError):
         self.timeout = timeout
 
 
+class NanitRequestRefused(NanitError):
+    """The camera answered a request with a status other than 200."""
+
+    def __init__(self, status_code: int, status_message: str) -> None:
+
+        super().__init__(status_message or f"status {status_code}")
+        self.status_code = status_code
+        self.status_message = status_message
+
+
 class NanitProtocolError(NanitError):
     """Protobuf decode failure or unexpected message structure."""
 

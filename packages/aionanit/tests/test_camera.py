@@ -953,7 +953,7 @@ class TestStreaming:
     async def test_start_streaming_reuses_provided_rtmps_url(self) -> None:
         cam, tm, _ = _make_camera()
         tm.async_get_access_token = AsyncMock(return_value="token_a")
-        cam._send_request = AsyncMock()
+        cam._send_request = AsyncMock(return_value=Response(status_code=200))
 
         await cam.async_start_streaming(rtmps_url="rtmps://media/custom.token")
 
@@ -1283,7 +1283,7 @@ class TestTimeoutForceReconnect:
     async def test_start_streaming_passes_reconnect_flag_through(self) -> None:
         """async_start_streaming forwards reconnect_on_failure to _send_request."""
         cam, *_ = _make_camera()
-        cam._send_request = AsyncMock()
+        cam._send_request = AsyncMock(return_value=Response(status_code=200))
 
         await cam.async_start_streaming(
             rtmps_url="rtmps://media-secured.nanit.com/nanit/baby.token",

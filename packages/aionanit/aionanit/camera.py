@@ -16,6 +16,7 @@ from .exceptions import (
     NanitAuthError,
     NanitCameraUnavailable,
     NanitConnectionError,
+    NanitRequestRefused,
     NanitRequestTimeout,
     NanitTransportError,
 )
@@ -285,11 +286,12 @@ class NanitCamera:
         self._update_state(status=status, kind=CameraEventKind.STATUS_UPDATE)
         return status
 
-    async def async_get_settings(self) -> SettingsState:
+    async def async_get_settings(self, *, reconnect_on_failure: bool = True) -> SettingsState:
         """GET_SETTINGS request."""
         resp = await self._send_request(
             RequestType.GET_SETTINGS,
             get_settings=GetSettings(all=True),
+            reconnect_on_failure=reconnect_on_failure,
         )
         settings = _parse_settings(resp)
         self._update_state(settings=settings, kind=CameraEventKind.SETTINGS_UPDATE)
@@ -526,6 +528,9 @@ class NanitCamera:
         WebSocket. Background keepalives need this because a control-session
         reconnect itself stops the camera's RTMPS push — the exact failure a
         keepalive exists to prevent.
+
+        Raises NanitRequestRefused with the camera's message when the camera
+        answers with anything but 200.
         """
         if rtmps_url is None:
             rtmps_url = await self.async_get_stream_rtmps_url()
@@ -540,7 +545,7 @@ class NanitCamera:
             self._transport.transport_kind.name if self._transport.connected else "disconnected",
         )
         try:
-            await self._send_request(
+            resp = await self._send_request(
                 RequestType.PUT_STREAMING,
                 streaming=streaming,
                 reconnect_on_failure=reconnect_on_failure,
@@ -552,19 +557,23 @@ class NanitCamera:
                 err,
             )
             raise
-        else:
-            _LOGGER.debug("PUT_STREAMING succeeded for camera %s", self._uid)
+        if resp.status_code != 200:
+            raise NanitRequestRefused(resp.status_code, resp.status_message)
+        _LOGGER.debug("PUT_STREAMING succeeded for camera %s", self._uid)
 
-    async def async_stop_streaming(self) -> None:
+    async def async_stop_streaming(
+        self, *, rtmps_url: str = "", reconnect_on_failure: bool = True
+    ) -> None:
         """Send PUT_STREAMING with status=STOPPED to camera."""
         streaming = Streaming(
             id=StreamIdentifier.MOBILE,
             status=StreamingStatus.STOPPED,
-            rtmp_url="",
+            rtmp_url=rtmps_url,
         )
         await self._send_request(
             RequestType.PUT_STREAMING,
             streaming=streaming,
+            reconnect_on_failure=reconnect_on_failure,
         )
 
     # ------------------------------------------------------------------
