@@ -3,21 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.core import HomeAssistant
 
 _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))
 
-from aionanit import NanitCamera, NanitRequestTimeout
+from aionanit import NanitCamera, NanitRequestTimeout, NanitTransportError
 from aionanit.models import ConnectionState, TransportKind
 from aionanit.proto import RequestType, Response, Settings, StreamingStatus
 from custom_components.nanit.camera import NanitCameraEntity
 from custom_components.nanit.coordinator import NanitPushCoordinator
-from custom_components.nanit.local_stream import is_valid_local_rtmp_url, redact_url
+from custom_components.nanit.local_stream import is_valid_local_rtmp_url
 
 URL = "rtmp://192.168.0.250:1935/nursery_camera_s3cret"
 CLOUD = "rtmps://media-secured.nanit.com/nanit/baby.token"
@@ -49,11 +50,6 @@ async def _resolve_hass(hass: Any) -> HomeAssistant:
 )
 def test_is_valid_local_rtmp_url(url: str, valid: bool) -> None:
     assert is_valid_local_rtmp_url(url) is valid
-
-
-def test_redact_url_hides_stream_path() -> None:
-    assert redact_url(URL) == "rtmp://192.168.0.250:1935/…"
-    assert "s3cret" not in redact_url(URL)
 
 
 AWAKE, ASLEEP, SILENT = Settings(sleep_mode=False), Settings(sleep_mode=True), None
@@ -158,3 +154,49 @@ async def test_after_a_dropped_session(
     assert entity.extra_state_attributes["local_stream_status"] == status
     await entity.async_will_remove_from_hass()
     coordinator._cancel_availability_timer()
+
+
+@pytest.mark.parametrize("answer", ["accepts", "refuses", "fails"])
+async def test_no_stream_key_is_logged(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture, answer: str
+) -> None:
+    """The camera and the transport may quote the URL or the key back; the log never does."""
+    hass = await _resolve_hass(hass)
+    caplog.set_level(logging.DEBUG)
+    key = "DUMMYKEY7f3a"
+    lan, cloud = f"rtmp://192.168.0.250:1935/crib_{key}", f"rtmps://nanit.test/nanit/baby.{key}"
+    camera = NanitCamera("cam_1", "baby", MagicMock(), MagicMock(), MagicMock())
+    camera._transport = MagicMock(connected=True, idle_seconds=0.0)
+
+    async def send(request_type: int, **kwargs: Any) -> Response:
+        if request_type == RequestType.GET_SETTINGS:
+            return Response(settings=AWAKE)
+        url = kwargs["streaming"].rtmp_url
+        quoted = f"no room for {url} (stream {url.rsplit('/', 1)[-1]})"
+        if answer == "fails":
+            raise NanitTransportError(quoted)
+        return Response(status_code=200 if answer == "accepts" else 403, status_message=quoted)
+
+    camera._send_request = send  # type: ignore[method-assign]
+    coordinator = NanitPushCoordinator(hass, MagicMock(), camera, MagicMock())
+    camera.subscribe(coordinator._on_camera_event)
+    entity = NanitCameraEntity(coordinator, camera, local_rtmp_url=lan)
+    entity.hass = hass
+    entity.async_write_ha_state = MagicMock()  # type: ignore[method-assign]
+    camera._on_connection_change(ConnectionState.CONNECTED, TransportKind.CLOUD, None)
+    await camera.async_get_settings()
+    await entity.async_added_to_hass()
+    await hass.async_block_till_done()
+    with patch("custom_components.nanit.camera._STREAM_RETRY_DELAY", 0):
+        await entity._async_start_streaming_safe(cloud)
+    await entity._async_stop_own_push(cloud)
+    await entity.async_will_remove_from_hass()
+
+    expected = {
+        "accepts": "accepted the local stream",
+        "refuses": "refused the local stream: no room for",
+        "fails": "PUT_STREAMING failed after",
+    }
+    assert expected[answer] in caplog.text
+    assert key not in caplog.text
+    assert "192.168.0.250" not in caplog.text

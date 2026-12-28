@@ -22,6 +22,7 @@ from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.util import dt as dt_util
 
 from aionanit import NanitCamera, NanitRequestRefused
+from aionanit.camera import hide_stream_url
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -40,16 +41,6 @@ def is_valid_local_rtmp_url(url: str) -> bool:
     if port is not None and not 1 <= port <= 65535:
         return False
     return parts.scheme in ("rtmp", "rtmps") and bool(parts.hostname) and len(parts.path) > 1
-
-
-def redact_url(url: str) -> str:
-    """Return scheme://host:port only; the stream path can be a secret."""
-    try:
-        parts = urlsplit(url)
-        port = f":{parts.port}" if parts.port else ""
-    except ValueError:
-        return "<invalid url>"
-    return f"{parts.scheme}://{parts.hostname}{port}/…"
 
 
 class LocalStreamStatus(StrEnum):
@@ -165,17 +156,12 @@ class LocalStreamKeeper:
             return
         if status is LocalStreamStatus.REFUSED:
             _LOGGER.warning(
-                "Camera %s refused the local stream to %s: %s",
+                "Camera %s refused the local stream: %s",
                 self._camera.uid,
-                redact_url(self._url),
                 reason,
             )
         elif status is LocalStreamStatus.OK:
-            _LOGGER.info(
-                "Camera %s accepted the local stream to %s",
-                self._camera.uid,
-                redact_url(self._url),
-            )
+            _LOGGER.info("Camera %s accepted the local stream", self._camera.uid)
         self._reason = reason
         if status != self.status:
             self.status = status
@@ -197,10 +183,9 @@ class LocalStreamKeeper:
             self._set_status(LocalStreamStatus.REFUSED, str(err))
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug(
-                "Local stream request to %s failed for camera %s: %s",
-                redact_url(self._url),
+                "Local stream request failed for camera %s: %s",
                 self._camera.uid,
-                err,
+                hide_stream_url(repr(err), self._url),
             )
             self._set_status(LocalStreamStatus.UNKNOWN)
         else:

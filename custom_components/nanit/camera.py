@@ -14,6 +14,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback, async_get
 from homeassistant.helpers.event import async_call_later
 
 from aionanit import NanitCamera, NanitRequestRefused
+from aionanit.camera import hide_stream_url
 from aionanit.models import ConnectionState
 
 from . import NanitConfigEntry
@@ -584,7 +585,11 @@ class NanitCameraEntity(NanitEntity, Camera):
             async with asyncio.timeout(_STREAM_STOP_TIMEOUT):
                 await self._camera.async_stop_streaming(rtmps_url=url, reconnect_on_failure=False)
         except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("Stopping an old push of camera %s failed: %r", self._camera.uid, err)
+            _LOGGER.debug(
+                "Stopping an old push of camera %s failed: %s",
+                self._camera.uid,
+                hide_stream_url(repr(err), url),
+            )
 
     async def _async_start_streaming_safe(
         self,
@@ -632,7 +637,7 @@ class NanitCameraEntity(NanitEntity, Camera):
                         "Camera %s refused the cloud stream request: %s", self._camera.uid, err
                     )
                 return True
-            except Exception:
+            except Exception as err:  # noqa: BLE001
                 if attempt < _STREAM_START_ATTEMPTS:
                     _LOGGER.debug(
                         "PUT_STREAMING attempt %d/%d failed for camera %s, retrying in %.0fs",
@@ -644,10 +649,10 @@ class NanitCameraEntity(NanitEntity, Camera):
                     await asyncio.sleep(_STREAM_RETRY_DELAY)
                 else:
                     _LOGGER.warning(
-                        "PUT_STREAMING failed after %d attempts for camera %s",
+                        "PUT_STREAMING failed after %d attempts for camera %s: %s",
                         _STREAM_START_ATTEMPTS,
                         self._camera.uid,
-                        exc_info=True,
+                        hide_stream_url(repr(err), rtmps_url),
                     )
         return False
 

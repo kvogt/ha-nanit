@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -105,6 +106,13 @@ _TOKEN_REFRESH_MIN_TTL: float = 360.0  # pre-emptive refresh threshold (> the 33
 _DEFAULT_SENSOR_POLL_INTERVAL: float = 120.0  # 2 min — poll sensors camera doesn't push
 _DEFAULT_PLAYBACK_POLL_INTERVAL: float = 30.0  # 30s — poll GET_PLAYBACK for external changes
 _STREAM_TOKEN_MIN_TTL: float = 3300.0  # Keep 45-minute HA sources inside JWT lifetime
+
+
+def hide_stream_url(text: str, url: str | None = None) -> str:
+    """Remove RTMP URLs from text; also ``url``'s last path part, which is the stream key."""
+    text = re.sub(r"\brtmps?://\S+", "<stream url>", text, flags=re.IGNORECASE)
+    key = url.rstrip("/").rsplit("/", 1)[-1] if url else ""
+    return text.replace(key, "<stream key>") if key else text
 
 
 class NanitCamera:
@@ -554,11 +562,13 @@ class NanitCamera:
             _LOGGER.warning(
                 "PUT_STREAMING failed for camera %s: %s",
                 self._uid,
-                err,
+                hide_stream_url(str(err), rtmps_url),
             )
             raise
         if resp.status_code != 200:
-            raise NanitRequestRefused(resp.status_code, resp.status_message)
+            raise NanitRequestRefused(
+                resp.status_code, hide_stream_url(resp.status_message, rtmps_url)
+            )
         _LOGGER.debug("PUT_STREAMING succeeded for camera %s", self._uid)
 
     async def async_stop_streaming(
