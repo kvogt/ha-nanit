@@ -13,6 +13,7 @@ from .exceptions import (
     NanitError,
     NanitMfaRequiredError,
     NanitProtocolError,
+    NanitRequestRefused,
     NanitRequestTimeout,
     NanitTransportError,
 )
@@ -84,6 +85,7 @@ __all__ = [
     "NanitError",
     "NanitMfaRequiredError",
     "NanitProtocolError",
+    "NanitRequestRefused",
     "NanitRequestTimeout",
     "NanitRestClient",
     "NanitTransportError",

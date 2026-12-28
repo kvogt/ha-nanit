@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -16,6 +17,7 @@ from .exceptions import (
     NanitAuthError,
     NanitCameraUnavailable,
     NanitConnectionError,
+    NanitRequestRefused,
     NanitRequestTimeout,
     NanitTransportError,
 )
@@ -104,6 +106,13 @@ _TOKEN_REFRESH_MIN_TTL: float = 360.0  # pre-emptive refresh threshold (> the 33
 _DEFAULT_SENSOR_POLL_INTERVAL: float = 120.0  # 2 min — poll sensors camera doesn't push
 _DEFAULT_PLAYBACK_POLL_INTERVAL: float = 30.0  # 30s — poll GET_PLAYBACK for external changes
 _STREAM_TOKEN_MIN_TTL: float = 3300.0  # Keep 45-minute HA sources inside JWT lifetime
+
+
+def hide_stream_url(text: str, url: str | None = None) -> str:
+    """Remove RTMP URLs from text; also ``url``'s last path part, which is the stream key."""
+    text = re.sub(r"\brtmps?://\S+", "<stream url>", text, flags=re.IGNORECASE)
+    key = url.rstrip("/").rsplit("/", 1)[-1] if url else ""
+    return text.replace(key, "<stream key>") if key else text
 
 
 class NanitCamera:
@@ -285,11 +294,12 @@ class NanitCamera:
         self._update_state(status=status, kind=CameraEventKind.STATUS_UPDATE)
         return status
 
-    async def async_get_settings(self) -> SettingsState:
+    async def async_get_settings(self, *, reconnect_on_failure: bool = True) -> SettingsState:
         """GET_SETTINGS request."""
         resp = await self._send_request(
             RequestType.GET_SETTINGS,
             get_settings=GetSettings(all=True),
+            reconnect_on_failure=reconnect_on_failure,
         )
         settings = _parse_settings(resp)
         self._update_state(settings=settings, kind=CameraEventKind.SETTINGS_UPDATE)
@@ -526,6 +536,9 @@ class NanitCamera:
         WebSocket. Background keepalives need this because a control-session
         reconnect itself stops the camera's RTMPS push — the exact failure a
         keepalive exists to prevent.
+
+        Raises NanitRequestRefused with the camera's message when the camera
+        answers with anything but 200.
         """
         if rtmps_url is None:
             rtmps_url = await self.async_get_stream_rtmps_url()
@@ -540,7 +553,7 @@ class NanitCamera:
             self._transport.transport_kind.name if self._transport.connected else "disconnected",
         )
         try:
-            await self._send_request(
+            resp = await self._send_request(
                 RequestType.PUT_STREAMING,
                 streaming=streaming,
                 reconnect_on_failure=reconnect_on_failure,
@@ -549,22 +562,28 @@ class NanitCamera:
             _LOGGER.warning(
                 "PUT_STREAMING failed for camera %s: %s",
                 self._uid,
-                err,
+                hide_stream_url(str(err), rtmps_url),
             )
             raise
-        else:
-            _LOGGER.debug("PUT_STREAMING succeeded for camera %s", self._uid)
+        if resp.status_code != 200:
+            raise NanitRequestRefused(
+                resp.status_code, hide_stream_url(resp.status_message, rtmps_url)
+            )
+        _LOGGER.debug("PUT_STREAMING succeeded for camera %s", self._uid)
 
-    async def async_stop_streaming(self) -> None:
+    async def async_stop_streaming(
+        self, *, rtmps_url: str = "", reconnect_on_failure: bool = True
+    ) -> None:
         """Send PUT_STREAMING with status=STOPPED to camera."""
         streaming = Streaming(
             id=StreamIdentifier.MOBILE,
             status=StreamingStatus.STOPPED,
-            rtmp_url="",
+            rtmp_url=rtmps_url,
         )
         await self._send_request(
             RequestType.PUT_STREAMING,
             streaming=streaming,
+            reconnect_on_failure=reconnect_on_failure,
         )
 
     # ------------------------------------------------------------------

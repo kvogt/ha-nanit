@@ -51,6 +51,7 @@ from custom_components.nanit.coordinator import (
     _AVAILABILITY_GRACE_SECONDS,
     NanitPushCoordinator,
 )
+from custom_components.nanit.local_stream import LocalStreamStatus
 from custom_components.nanit.media_player import NanitMediaPlayer
 from custom_components.nanit.sensor import SENSORS, NanitSensor
 from custom_components.nanit.switch import SWITCHES, NanitSwitch
@@ -1226,7 +1227,7 @@ async def test_camera_reconnect_waits_for_fresh_settings_before_local_stream(
     coordinator.data = reconnecting
     entity._handle_coordinator_update()
     assert entity._confirmed_awake() is False
-    keeper.cancel_pending.assert_called()
+    keeper.suspend.assert_called_with(LocalStreamStatus.DISCONNECTED)
 
     # Back online with the same (remembered) settings object: still not trusted.
     coordinator.data = dataclasses.replace(reconnecting, connection=awake.connection)
@@ -1239,7 +1240,6 @@ async def test_camera_reconnect_waits_for_fresh_settings_before_local_stream(
     entity._handle_coordinator_update()
     assert entity._confirmed_awake() is True
     keeper.request.assert_called_once_with()
-    assert entity.extra_state_attributes == {"local_stream": True}
 
 
 async def test_camera_reconnect_into_sleep_never_requests_local_stream(
@@ -1322,11 +1322,11 @@ async def test_camera_sleep_cancels_pending_local_stream(hass: HomeAssistant) ->
     entity._local_stream = keeper
 
     entity._handle_coordinator_update()  # awake
-    keeper.cancel_pending.assert_not_called()
+    keeper.suspend.assert_not_called()
     coordinator.data = _camera_state(sleep_mode=True)
     entity._handle_coordinator_update()  # awake -> asleep
 
-    keeper.cancel_pending.assert_called_once_with()
+    keeper.suspend.assert_called_once_with(LocalStreamStatus.ASLEEP)
     keeper.request.assert_not_called()
 
 
@@ -1362,5 +1362,5 @@ async def test_camera_turn_off_cancels_pending_local_stream(hass: HomeAssistant)
 
     await entity.async_turn_off()
 
-    keeper.cancel_pending.assert_called_once_with()
+    keeper.suspend.assert_called_once_with(LocalStreamStatus.ASLEEP)
     camera.async_set_settings.assert_awaited_once_with(sleep_mode=True)

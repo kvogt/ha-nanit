@@ -12,16 +12,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
-from datetime import timedelta
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta
+from enum import StrEnum
 from urllib.parse import urlsplit
 
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.util import dt as dt_util
 
-from aionanit import NanitCamera
-from aionanit.parsers import _parse_settings
-from aionanit.proto import GetSettings, RequestType
+from aionanit import NanitCamera, NanitRequestRefused
+from aionanit.camera import hide_stream_url
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -42,28 +43,23 @@ def is_valid_local_rtmp_url(url: str) -> bool:
     return parts.scheme in ("rtmp", "rtmps") and bool(parts.hostname) and len(parts.path) > 1
 
 
-def redact_url(url: str) -> str:
-    """Return scheme://host:port only; the stream path can be a secret."""
-    try:
-        parts = urlsplit(url)
-        port = f":{parts.port}" if parts.port else ""
-    except ValueError:
-        return "<invalid url>"
-    return f"{parts.scheme}://{parts.hostname}{port}/…"
+class LocalStreamStatus(StrEnum):
+    """What the camera last said about the LAN push."""
+
+    OK = "ok"
+    REFUSED = "refused"
+    ASLEEP = "asleep"
+    DISCONNECTED = "disconnected"
+    UNKNOWN = "unknown"
 
 
-async def async_camera_reports_awake(camera: NanitCamera) -> bool:
-    """Ask the camera for its settings now; True only if the reply says sleep mode is off.
+async def async_get_reported_sleep_mode(camera: NanitCamera) -> bool | None:
+    """Ask the camera for its settings now and return the sleep mode in that reply.
 
-    A reply without the sleep field counts as asleep. The request skips the
-    library's reconnect-on-timeout, which would itself stop the camera's pushes.
+    None means the reply had no sleep field. The request skips the library's
+    reconnect-on-timeout, which would itself stop the camera's pushes.
     """
-    resp = await camera._send_request(
-        RequestType.GET_SETTINGS,
-        get_settings=GetSettings(all=True),
-        reconnect_on_failure=False,
-    )
-    return _parse_settings(resp).sleep_mode is False
+    return (await camera.async_get_settings(reconnect_on_failure=False)).sleep_mode
 
 
 class LocalStreamKeeper:
@@ -75,18 +71,31 @@ class LocalStreamKeeper:
         camera: NanitCamera,
         url: str,
         is_awake: Callable[[], bool],
+        *,
+        release_cloud: Callable[[], Awaitable[bool]],
+        resume_cloud: Callable[[], None],
+        on_status: Callable[[], None],
     ) -> None:
         """Initialize.
 
-        ``is_awake`` must return True only when the camera is known to be out of
-        sleep mode; an unknown state counts as asleep.
+        ``is_awake`` is read right after the camera's own sleep report and must
+        return True only when the camera is known to be out of sleep mode.
+        ``release_cloud`` stops this integration's own cloud pushes and returns
+        True if that may have freed a stream slot; ``resume_cloud`` asks for
+        them again. ``on_status`` runs after every status change.
         """
         self._hass = hass
         self._camera = camera
         self._url = url
         self._is_awake = is_awake
+        self._release_cloud = release_cloud
+        self._resume_cloud = resume_cloud
+        self._on_status = on_status
         self._cancel_interval: CALLBACK_TYPE | None = None
         self._task: asyncio.Task[None] | None = None
+        self._reason: str | None = None
+        self.status = LocalStreamStatus.UNKNOWN
+        self.status_changed: datetime = dt_util.utcnow()
 
     @property
     def url(self) -> str:
@@ -108,11 +117,16 @@ class LocalStreamKeeper:
         if self._cancel_interval is not None:
             self._cancel_interval()
             self._cancel_interval = None
-        self.cancel_pending()
+        self._cancel_task()
 
     @callback
-    def cancel_pending(self) -> None:
-        """Drop an in-flight request, e.g. when the camera goes to sleep."""
+    def suspend(self, status: LocalStreamStatus) -> None:
+        """Drop an in-flight request because the camera went to sleep or disconnected."""
+        self._cancel_task()
+        self._set_status(status)
+
+    @callback
+    def _cancel_task(self) -> None:
         if self._task is not None and not self._task.done():
             self._task.cancel()
         self._task = None
@@ -126,7 +140,8 @@ class LocalStreamKeeper:
         """Send PUT_STREAMING once, unless a send is already in flight."""
         if self._cancel_interval is None:
             return
-        if not self._is_awake() or not self._camera.connected:
+        if not self._camera.connected:
+            self._set_status(LocalStreamStatus.DISCONNECTED)
             return
         if self._task is not None and not self._task.done():
             return
@@ -134,33 +149,67 @@ class LocalStreamKeeper:
             self._async_send(), name=f"nanit_local_stream_{self._camera.uid}"
         )
 
+    @callback
+    def _set_status(self, status: LocalStreamStatus, reason: str | None = None) -> None:
+        """Record what the camera said; log a refusal, its reason and its end once each."""
+        if status == self.status and reason == self._reason:
+            return
+        if status is LocalStreamStatus.REFUSED:
+            _LOGGER.warning(
+                "Camera %s refused the local stream: %s",
+                self._camera.uid,
+                reason,
+            )
+        elif status is LocalStreamStatus.OK:
+            _LOGGER.info("Camera %s accepted the local stream", self._camera.uid)
+        self._reason = reason
+        if status != self.status:
+            self.status = status
+            self.status_changed = dt_util.utcnow()
+            self._on_status()
+
     async def _async_send(self) -> None:
         try:
             # The camera itself confirms it is awake right before every
             # request; cached or merged state is never enough.
-            if not await async_camera_reports_awake(self._camera) or not self._is_awake():
-                _LOGGER.debug(
-                    "Camera %s did not report sleep mode off; local stream not requested",
-                    self._camera.uid,
+            sleep_mode = await async_get_reported_sleep_mode(self._camera)
+            if sleep_mode is not False or not self._is_awake():
+                self._set_status(
+                    LocalStreamStatus.ASLEEP if sleep_mode else LocalStreamStatus.UNKNOWN
                 )
                 return
-            # Best effort: forcing a control reconnect on a late ACK would
-            # itself stop the camera's pushes.
+            await self._async_put()
+        except NanitRequestRefused as err:
+            self._set_status(LocalStreamStatus.REFUSED, str(err))
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug(
+                "Local stream request failed for camera %s: %s",
+                self._camera.uid,
+                hide_stream_url(repr(err), self._url),
+            )
+            self._set_status(LocalStreamStatus.UNKNOWN)
+        else:
+            self._set_status(LocalStreamStatus.OK)
+
+    async def _async_put(self) -> None:
+        """Ask for the push; on a refusal, give up our own cloud push and ask once more.
+
+        Best effort: forcing a control reconnect on a late ACK would itself
+        stop the camera's pushes.
+        """
+        try:
             await self._camera.async_start_streaming(
                 rtmps_url=self._url, reconnect_on_failure=False
             )
-        except asyncio.CancelledError:
-            raise
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.debug(
-                "Local stream request to %s failed for camera %s: %s",
-                redact_url(self._url),
-                self._camera.uid,
-                err,
-            )
+        except NanitRequestRefused:
+            if not await self._release_cloud():
+                raise
         else:
-            _LOGGER.debug(
-                "Local stream requested to %s for camera %s",
-                redact_url(self._url),
-                self._camera.uid,
+            return
+        try:
+            await self._camera.async_start_streaming(
+                rtmps_url=self._url, reconnect_on_failure=False
             )
+        except Exception:
+            self._resume_cloud()
+            raise
